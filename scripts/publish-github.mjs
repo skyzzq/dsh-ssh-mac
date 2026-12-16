@@ -167,7 +167,13 @@ if (!release) {
   })
   console.log(`release ${tag} updated to latest`)
 }
-if (existsSync(tarball) && !(release.assets ?? []).some(asset => asset.name === 'dsh-ssh-mac.tgz')) {
+if (existsSync(tarball)) {
+  // Replacing the asset is mandatory: a stale tgz on a re-published release
+  // silently serves the previous build through latest/download.
+  for (const asset of (release.assets ?? []).filter(a => a.name === 'dsh-ssh-mac.tgz')) {
+    await api('DELETE', `/repos/${owner}/${repoName}/releases/assets/${asset.id}`)
+    console.log(`removed stale asset ${asset.id}`)
+  }
   const upload = await fetch(`https://uploads.github.com/repos/${owner}/${repoName}/releases/${release.id}/assets?name=dsh-ssh-mac.tgz`, {
     method: 'POST',
     headers: {

@@ -61,6 +61,14 @@ export class SshEngine {
     this.opts.connectTimeoutMs = timeoutMs
   }
 
+  /**
+   * Change the idle reaping policy. Zero disables it so connections follow the
+   * client/browser lifetime; a positive value restores idle sweeping (ms).
+   */
+  setIdleTimeout(timeoutMs: number): void {
+    this.opts.idleTimeoutMs = timeoutMs > 0 ? timeoutMs : 0
+  }
+
   // ---------------------------------------------------------------- config
 
   /** Secret-free host list (filtered by the optional query). */
@@ -160,6 +168,16 @@ export class SshEngine {
   dropAlias(alias: string): void {
     stopAllTunnels(this, alias)
     disposeRecord(this, alias)
+  }
+
+  /**
+   * Close every pooled connection and tunnel without disposing the engine.
+   * Used when the last browser client goes away: the plugin stays mounted and
+   * the next client re-connects from the current host config.
+   */
+  closeConnections(): void {
+    for (const id of [...this.tunnels.keys()]) stopTunnel(this, id)
+    for (const alias of [...this.pool.keys()]) disposeRecord(this, alias)
   }
 
   // ------------------------------------------------------------- misc

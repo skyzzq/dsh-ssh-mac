@@ -14,7 +14,8 @@ import type {} from '@deepseek-ai/dsh-host-webserver'
 import type {} from '@deepseek-ai/dsh-system-prompt'
 import type {} from '@deepseek-ai/dsh-tools'
 import { SshEngine } from './engine.ts'
-import { DEFAULT_CONNECT_TIMEOUT_MS } from './engine/connection-pool.ts'
+import { DEFAULT_CONNECT_TIMEOUT_MS, DEFAULT_IDLE_TIMEOUT_MS } from './engine/connection-pool.ts'
+import { PresenceRegistry } from './presence.ts'
 import { MAC_DEFAULTS, invalidateMacCache, type MacOptions } from './mac/resolve.ts'
 import { readNeighborTableSync } from './mac/neighbor.ts'
 import { makeRoutes } from './routes.ts'
@@ -65,6 +66,17 @@ export interface Config {
    */
   connectTimeoutMs?: number
   /**
+   * Enable closing connections when the last browser client goes away. When
+   * false (the default), connections are kept alive regardless of client
+   * presence and only an explicit disconnect or idleTimeoutMs ends them.
+   */
+  closeOnClientExit?: boolean
+  /**
+   * Close pooled connections after this many idle milliseconds. Zero (the
+   * default) means no idle reaping at all.
+   */
+  idleTimeoutMs?: number
+  /**
    * Resolve recorded hardware addresses before connecting (MAC-first). On by
    * default: with it off, hosts dial their configured address only.
    */
@@ -106,6 +118,8 @@ export interface ResolvedConfig {
   enabled?: ConfigField<boolean>
   terminalFontFamily?: ConfigField<string>
   connectTimeoutMs?: ConfigField<number>
+  closeOnClientExit?: ConfigField<boolean>
+  idleTimeoutMs?: ConfigField<number>
   macFirstEnabled?: ConfigField<boolean>
   macResolveTtlMs?: ConfigField<number>
   macLearn?: ConfigField<boolean>
@@ -130,6 +144,10 @@ export const Config = z.object({
   terminalFontFamily: z.string().default('').volatile(),
   connectTimeoutMs: z.number().step(1).min(1_000).max(600_000).default(DEFAULT_CONNECT_TIMEOUT_MS).volatile()
     .description('TCP connect, SSH key exchange and user authentication timeout in milliseconds; raise it for hosts whose authentication is slow.'),
+  closeOnClientExit: z.boolean().default(false).volatile()
+    .description('Close SSH connections when the last browser tab closes (default: off, connections stay alive).'),
+  idleTimeoutMs: z.number().step(1).min(0).max(86_400_000).default(DEFAULT_IDLE_TIMEOUT_MS).volatile()
+    .description('Close pooled connections after this many idle milliseconds; 0 (default) never reaps by idle time.'),
   macFirstEnabled: z.boolean().default(MAC_DEFAULTS.enabled).volatile()
     .description('Resolve a host by its recorded MAC address before connecting (MAC-first), falling back to the configured address.'),
   macResolveTtlMs: z.number().step(1).min(0).max(3_600_000).default(MAC_DEFAULTS.ttlMs).volatile()
@@ -209,7 +227,7 @@ const SECTION_ORDER = PLUGIN_TOOL_SECTION_ORDERS.ssh
 const SSH_TOOL_NAMES = ['ssh_list', 'ssh_exec', 'ssh_upload', 'ssh_download', 'ssh_tunnel', 'ssh_cluster', 'ssh_mac'] as const
 
 /** Model-facing announcement: plugin presence, capabilities, and limits. */
-export const SSH_GUIDANCE = '本机已安装 dsh-ssh 插件（DSH 远程 SSH 运维）：侧边栏「SSH」入口；在 dsh-web 插件全家桶仓库（packages/dsh-ssh）统一维护。能力：主机配置存 $DSH_HOME/dsh-ssh.json（默认 ~/.dsh）（可从 ~/.ssh/config 导入）；持久连接池复用长连接（空闲 30 分钟自动断开）；ssh_list 列出主机、ssh_exec 执行远程命令、ssh_upload/ssh_download 传输文件、ssh_tunnel 本地端口转发（访问远程数据库/内网服务）、ssh_cluster 按 aliases/environment/tags 至少一种非空 selector 筛选后集群并发执行；支持密钥/密码/ssh-agent 认证、passphrase 密钥、ProxyJump 跳板机（别名或 [user@]host[:port] 地址）与 OpenSSH 语义的 ProxyCommand（跳过堡垒机客户端场景，只能由用户在 GUI 配置，agent 不可写）；Web 终端走 WebSocket。限制：主机操作由用户在 GUI 中配置后 agent 方可使用；密码以明文存在用户主目录私有文件（权限 0600）；命令输出原样返回、可能含敏感信息；断线重连可能重放非幂等命令；传输/执行消耗真实远程资源，先确认再操作。路径区分：本机（dsh host）上的文件与命令一律用本地工具（read / write / edit / bash），ssh_* 工具只针对远程主机上的路径。用户提到「SSH / 远程服务器 / 服务器操作 / 跳板机 / 隧道 / 部署 / 上传下载」时即指本插件，请据此协作。'
+export const SSH_GUIDANCE = '本机已安装 dsh-ssh 插件（DSH 远程 SSH 运维）：侧边栏「SSH」入口；在 dsh-web 插件全家桶仓库（packages/dsh-ssh）统一维护。能力：主机配置存 $DSH_HOME/dsh-ssh.json（默认 ~/.dsh）（可从 ~/.ssh/config 导入）；持久连接池复用长连接（默认保活：不按空闲断开、也不随网页关闭而清理；可在插件设置里开启 closeOnClientExit 让最后一个网页关闭后清理，或设置 idleTimeoutMs 启用空闲回收，或手动断开单台）；ssh_list 列出主机、ssh_exec 执行远程命令、ssh_upload/ssh_download 传输文件、ssh_tunnel 本地端口转发（访问远程数据库/内网服务）、ssh_cluster 按 aliases/environment/tags 至少一种非空 selector 筛选后集群并发执行；支持密钥/密码/ssh-agent 认证、passphrase 密钥、ProxyJump 跳板机（别名或 [user@]host[:port] 地址）与 OpenSSH 语义的 ProxyCommand（跳过堡垒机客户端场景，只能由用户在 GUI 配置，agent 不可写）；Web 终端走 WebSocket。限制：主机操作由用户在 GUI 中配置后 agent 方可使用；密码以明文存在用户主目录私有文件（权限 0600）；命令输出原样返回、可能含敏感信息；断线重连可能重放非幂等命令；传输/执行消耗真实远程资源，先确认再操作。路径区分：本机（dsh host）上的文件与命令一律用本地工具（read / write / edit / bash），ssh_* 工具只针对远程主机上的路径。用户提到「SSH / 远程服务器 / 服务器操作 / 跳板机 / 隧道 / 部署 / 上传下载」时即指本插件，请据此协作。'
 
 /**
  * MAC-first addendum: how a recorded hardware address changes connecting.
@@ -242,6 +260,7 @@ function applyImpl(ctx: Context, config?: ResolvedConfig): void {
   const store = new HostStore(undefined, undefined, neighborMac)
   const engine = new SshEngine(store, {
     connectTimeoutMs: readConfigField(config?.connectTimeoutMs, DEFAULT_CONNECT_TIMEOUT_MS),
+    idleTimeoutMs: readConfigField(config?.idleTimeoutMs, DEFAULT_IDLE_TIMEOUT_MS),
     mac: macOptions(config),
     preferKey: readConfigField(config?.preferKey, true),
   })
@@ -262,8 +281,22 @@ function applyImpl(ctx: Context, config?: ResolvedConfig): void {
     }
   }
 
+  // When the last browser client goes away, end PTY sessions and pooled
+  // connections; the plugin stays mounted for the next client.
+  let terminalSessions: ReturnType<typeof makeRoutes>['terminalSessions'] | undefined
+  const presence = new PresenceRegistry({
+    enabled: readConfigField(config?.closeOnClientExit, false),
+    onEmpty: () => {
+      engine.closeConnections()
+      terminalSessions?.dispose()
+    },
+  })
+  ctx.effect(() => () => { presence.dispose() }, 'dsh-ssh: presence')
+
   // The /api/dsh-ssh route family + terminal upgrade.
-  const { routes, upgrade, terminalSessions } = makeRoutes({ store, engine })
+  const built = makeRoutes({ store, engine, presence })
+  const { routes, upgrade } = built
+  terminalSessions = built.terminalSessions
   let disposeRoutes: (() => void) | undefined
 
   // Agent tools + their prompt sections.
@@ -289,6 +322,8 @@ function applyImpl(ctx: Context, config?: ResolvedConfig): void {
     // connection ceiling before re-deriving the surfaces so connections opened
     // by the request that follows use the new value.
     engine.setConnectTimeout(readConfigField(config?.connectTimeoutMs, DEFAULT_CONNECT_TIMEOUT_MS))
+    engine.setIdleTimeout(readConfigField(config?.idleTimeoutMs, DEFAULT_IDLE_TIMEOUT_MS))
+    presence.setEnabled(readConfigField(config?.closeOnClientExit, false))
     // Resolution knobs are read on every connect, so a settings edit lands
     // without a remount; a change to them also drops addresses resolved under
     // the previous policy.
@@ -333,7 +368,7 @@ function applyImpl(ctx: Context, config?: ResolvedConfig): void {
           upgradeDisposer()
           // Dropping the routes also ends the terminal sessions they served:
           // a live shell must not outlive the surface that can reach it.
-          terminalSessions.dispose()
+          terminalSessions?.dispose()
         }
       },
       'dsh-ssh: routes',

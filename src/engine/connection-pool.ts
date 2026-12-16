@@ -13,7 +13,11 @@ import { startProxyCommand, type ProxyTarget } from './proxy-command.ts'
 
 /** Default engine knobs. */
 export interface EngineOptions {
-  /** Connections idle longer than this are closed (ms). */
+  /**
+   * Connections idle longer than this are closed (ms). Zero (the default)
+   * disables idle reaping: connections follow the client lifetime and close
+   * only when the last browser goes away or the user closes them.
+   */
   idleTimeoutMs?: number
   /**
    * Ceiling for the whole pre-ready sequence (ms): TCP connect, SSH key
@@ -48,9 +52,16 @@ export interface EngineOptions {
  */
 export const DEFAULT_CONNECT_TIMEOUT_MS = 30_000
 
+/**
+ * Default idle timeout. Zero disables idle-based reaping entirely: connections
+ * are then closed only when the client goes away or the user closes them
+ * explicitly. Set a positive value to opt back into idle sweeping.
+ */
+export const DEFAULT_IDLE_TIMEOUT_MS = 0
+
 /** Default engine knobs (applied when an option is omitted). */
 export const DEFAULTS: Required<EngineOptions> = {
-  idleTimeoutMs: 30 * 60_000,
+  idleTimeoutMs: DEFAULT_IDLE_TIMEOUT_MS,
   connectTimeoutMs: DEFAULT_CONNECT_TIMEOUT_MS,
   keepaliveIntervalMs: 15_000,
   maxOutputBytes: 2 * 1024 * 1024,
@@ -159,6 +170,13 @@ export function buildConnectConfig(entry: SshHostEntry, sock: ConnectConfig['soc
       throw new Error('private key is not readable as a key file: ' + (entry.auth.keyPath ?? '(unset)'))
     }
     methods.push('publickey')
+    // A key-first host may still carry a password as a fallback: when the key
+    // is rejected (rotated authorized_keys, re-imaged machine), the stored
+    // password keeps the host reachable. Offered only after publickey.
+    if (entry.auth.password) {
+      config.password = entry.auth.password
+      methods.push('password')
+    }
   }
   if (methods.length > 1) {
     // 'none' stays first (ssh2 probes it before any credential, and a server
@@ -619,6 +637,8 @@ export function endRecordChain(record: PoolRecord): void {
 
 /** Close connections idle beyond the threshold (skips pinned and in-flight). */
 export function sweepPool(engine: PoolEngine): void {
+  // idleTimeoutMs === 0 means "follow the client lifetime" — no idle reaping.
+  if (engine.opts.idleTimeoutMs <= 0) return
   const cutoff = Date.now() - engine.opts.idleTimeoutMs
   for (const [alias, record] of engine.pool) {
     if (!record.pinned && record.inFlight === 0 && record.idleAt < cutoff) {

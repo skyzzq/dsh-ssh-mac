@@ -47,8 +47,8 @@ const entry = `url: ${slug}
 name: ${owner}/${repo}
 category: remote
 description:
-  en: MAC-first SSH plugin with dynamic MAC resolution, multi-terminal lists, and resizable floating window.
-  zh: 基于网卡 MAC 动态寻址建链的 SSH 增强插件，支持多终端列表分屏与可调节大小独立浮窗。
+  en: MAC-first SSH plugin with dynamic MAC resolution, multi-pane terminals, resizable floating window, and persistent connections that stay alive by default.
+  zh: 基于网卡 MAC 动态寻址建链的 SSH 增强插件：多终端列表分屏、可调节大小独立浮窗，连接默认长连接保活。
 tarball: https://github.com/${owner}/${repo}/releases/latest/download/dsh-ssh-mac.tgz
 `
 writeFileSync(join(entryDir, `awesome-entry-${owner}__${repo}.yml`), entry)

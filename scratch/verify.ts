@@ -5,10 +5,11 @@
  * node --experimental-strip-types scratch/verify.ts
  */
 import { mkdtempSync, writeFileSync, readdirSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { tmpdir, homedir } from 'node:os'
 import { join } from 'node:path'
 import { HostStore } from '../src/store.ts'
-import { buildConnectConfig, DEFAULTS, isEncryptedPrivateKey } from '../src/engine/connection-pool.ts'
+import { buildConnectConfig, DEFAULTS, DEFAULT_IDLE_TIMEOUT_MS, isEncryptedPrivateKey, sweepPool, type PoolEngine, type PoolRecord } from '../src/engine/connection-pool.ts'
+import { PresenceRegistry } from '../src/presence.ts'
 import { MAC_DEFAULTS, recordConnectionIdentity, resolveMacTarget, invalidateMacCache } from '../src/mac/resolve.ts'
 import type { SshHostEntry } from '../src/protocol.ts'
 
@@ -89,6 +90,13 @@ const keyFirst = buildConnectConfig(passwordEntry, undefined, { ...DEFAULTS, pre
 ok('auth: key offered first', Array.isArray(keyFirst.authHandler) && (keyFirst.authHandler as string[])[1] === 'publickey' && (keyFirst.authHandler as string[])[2] === 'password', JSON.stringify(keyFirst.authHandler))
 const passwordOnly = buildConnectConfig(passwordEntry, undefined, { ...DEFAULTS, preferKey: false })
 ok('auth: preferKey=false keeps password-only', passwordOnly.authHandler === undefined && passwordOnly.password === 'secret', String(passwordOnly.authHandler))
+// A key-first host may carry a password fallback; publickey must precede it.
+const keyWithFallback: SshHostEntry = {
+  ...passwordEntry,
+  auth: { kind: 'key', keyPath: join(homedir(), '.ssh', 'id_ed25519'), password: 'fallback' },
+}
+const keyFallback = buildConnectConfig(keyWithFallback, undefined, DEFAULTS)
+ok('auth: key-first keeps password fallback', keyFallback.password === 'fallback' && Array.isArray(keyFallback.authHandler) && (keyFallback.authHandler as string[])[1] === 'publickey' && (keyFallback.authHandler as string[])[2] === 'password', JSON.stringify(keyFallback.authHandler))
 
 // 9. Seeding: a new record picks up the MAC the table already knows.
 const dir = mkdtempSync(join(tmpdir(), 'ssh-mac-verify-'))
@@ -149,3 +157,37 @@ ok('ipv6: global address rejected', isLinkLocalIpv6('2001:db8::1') === false)
 ok('ipv6: zone split', splitZone('fe80::1%12').zone === '12', String(splitZone('fe80::1%12').zone))
 ok('ipv6: endpoint bracketed', formatEndpoint('fe80::1%2', 22) === '[fe80::1%2]:22', formatEndpoint('fe80::1%2', 22))
 ok('ipv6: v4 endpoint unchanged', formatEndpoint('10.147.1.227', 22) === '10.147.1.227:22')
+
+// Client lifetime: the default idle policy is off, so an old connection is
+// never swept; presence cleanup fires once after the last client disappears.
+ok('lifetime: default idle sweep disabled', DEFAULT_IDLE_TIMEOUT_MS === 0 && DEFAULTS.idleTimeoutMs === 0, String(DEFAULTS.idleTimeoutMs))
+let swept = 0
+const fakeRecord = (): PoolRecord => ({
+  client: { end: () => { swept += 1 } } as unknown as PoolRecord['client'],
+  hops: [],
+  idleAt: Date.now() - 10 * 60_000,
+  pinned: false,
+  broken: false,
+  inFlight: 0,
+})
+const fakePoolEngine = (idleTimeoutMs: number): PoolEngine => ({
+  store: {} as PoolEngine['store'],
+  opts: { ...DEFAULTS, idleTimeoutMs },
+  pool: new Map([['old', fakeRecord()]]),
+  acquireQueue: new Map(),
+})
+sweepPool(fakePoolEngine(0))
+ok('lifetime: zero idle keeps connections', swept === 0)
+sweepPool(fakePoolEngine(1_000))
+ok('lifetime: positive idle closes them', swept === 1, String(swept))
+let emptied = 0
+const presence = new PresenceRegistry({ onEmpty: () => { emptied += 1 }, graceMs: 5, sweepMs: 60_000 })
+presence.touch('tab-a')
+presence.close('tab-a')
+await new Promise(resolve => setTimeout(resolve, 25))
+ok('lifetime: presence fires once after grace', emptied === 1, String(emptied))
+presence.touch('tab-b')
+presence.close('tab-b')
+await new Promise(resolve => setTimeout(resolve, 25))
+ok('lifetime: presence re-arms', emptied === 2, String(emptied))
+presence.dispose()

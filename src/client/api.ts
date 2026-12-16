@@ -9,6 +9,7 @@ import {
   type ExecResult,
   type HostPayload,
   type ImportResult,
+  type PresenceAction,
   type RemoteDirEntry,
   type SshHostSummary,
   type TerminalClientFrame,
@@ -295,6 +296,17 @@ export class SshApi {
     const response = await fetch(SSH_API.importSshConfig, { method: 'POST' })
     const body = await readJson<{ result: ImportResult }>(response)
     return body.result
+  }
+
+  /** Report this browser client's presence; keepalive survives unload. */
+  presence(clientId: string, action: PresenceAction, keepalive = false): Promise<{ ok: boolean; enabled?: boolean; clients?: number }> {
+    const response = fetch(SSH_API.presence, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ clientId, action }),
+      ...(keepalive ? { keepalive: true } : {}),
+    })
+    return response.then(r => readJson<{ ok: boolean; enabled?: boolean; clients?: number }>(r))
   }
 
   // ---------------------------------------------------------------- ops

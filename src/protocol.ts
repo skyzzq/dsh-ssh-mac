@@ -30,7 +30,10 @@ export interface SshHostEntry {
     keyPath?: string
     /** Passphrase for an encrypted key. */
     passphrase?: string
-    /** Password for 'password' auth. */
+    /**
+     * Password credential. Required for 'password' auth; for 'key' auth it is
+     * an optional fallback, tried only after publickey is rejected.
+     */
     password?: string
     /**
      * ssh-agent endpoint for 'agent' auth. A socket path, the special value
@@ -255,7 +258,18 @@ export const SSH_API = {
   ls: SSH_API_BASE + '/ls',
   tunnel: SSH_API_BASE + '/tunnel',
   terminal: SSH_API_BASE + '/terminal',
+  presence: SSH_API_BASE + '/presence',
 } as const
+
+/** Client presence report: keep SSH sessions aligned with the browser lifetime. */
+export type PresenceAction = 'open' | 'heartbeat' | 'close'
+
+export interface PresencePayload {
+  /** Stable id for this browser tab/window. */
+  clientId: string
+  /** open = mount, heartbeat = still here, close = unloading. */
+  action: PresenceAction
+}
 
 /** NDJSON transfer stream line shapes (upload). */
 export type TransferStreamLine =

@@ -22,6 +22,7 @@ import type {} from '@deepseek-ai/dsh-client-ui-slots'
 import { SshApi } from './api.ts'
 import { en, zh, type SshKey } from './locales.ts'
 import { registerSshPanel } from './native-panel.tsx'
+import { BrowserPresence } from './presence.ts'
 import { PanelController, SSH_PANEL_ID } from './panel/controller.ts'
 import type { TerminalFontSource } from './panel/helpers.ts'
 import { setRuntimeTranslate } from './panel/helpers.ts'
@@ -110,6 +111,11 @@ export function apply(ctx: ClientContext): void {
     },
   })
   const api = new SshApi()
+  // Keep pooled connections and PTY sessions aligned with this browser's
+  // lifetime; the Host closes them once the last client disappears.
+  const presence = new BrowserPresence(api)
+  presence.start()
+  ctx.effect(() => () => { presence.dispose() }, 'dsh-ssh: browser presence')
   // Live terminal-font preference (issue #577): the field lives in this
   // plugin's own profile entry, whose settings page the Host generates from
   // the plugin Config schema; the panel re-applies a change to open terminals

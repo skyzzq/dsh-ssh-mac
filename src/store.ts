@@ -52,7 +52,7 @@ export function validateHostPayload(payload: unknown): string | undefined {
     if (auth.kind === 'key' && (typeof auth.keyPath !== 'string' || auth.keyPath.trim() === '')) {
       return 'auth.keyPath is required for key auth'
     }
-    if (auth.kind === 'password' && auth.password !== undefined && typeof auth.password !== 'string') {
+    if ((auth.kind === 'password' || auth.kind === 'key') && auth.password !== undefined && typeof auth.password !== 'string') {
       return 'auth.password must be a string when provided'
     }
     if (auth.kind === 'agent' && auth.agentPath !== undefined && typeof auth.agentPath !== 'string') {
@@ -205,7 +205,9 @@ export class HostStore {
         kind: payload.auth.kind,
         keyPath: payload.auth.kind === 'key' ? expandHome(payload.auth.keyPath?.trim() ?? '') : undefined,
         passphrase: payload.auth.kind === 'key' ? payload.auth.passphrase ?? undefined : undefined,
-        password: payload.auth.kind === 'password' ? payload.auth.password : undefined,
+        // A key-first host may carry a password as a fallback (tried only
+        // after publickey), so keep it for both key and password kinds.
+        password: payload.auth.kind === 'key' || payload.auth.kind === 'password' ? payload.auth.password : undefined,
         agentPath: payload.auth.kind === 'agent' ? normalizeAgentPath(payload.auth.agentPath) : undefined,
       },
       proxyJump: [...(payload.proxyJump ?? [])],
@@ -282,7 +284,7 @@ export class HostStore {
       if (auth.kind === 'key' && (typeof auth.keyPath !== 'string' || auth.keyPath.trim() === '')) {
         throw new Error('auth.keyPath is required for key auth')
       }
-      if (auth.kind === 'password' && auth.password !== undefined && typeof auth.password !== 'string') {
+      if ((auth.kind === 'password' || auth.kind === 'key') && auth.password !== undefined && typeof auth.password !== 'string') {
         throw new Error('auth.password must be a string when provided')
       }
       if (auth.kind === 'agent' && auth.agentPath !== undefined && typeof auth.agentPath !== 'string') {
@@ -299,7 +301,12 @@ export class HostStore {
         passphrase: auth.kind === 'key'
           ? (auth.passphrase !== undefined ? auth.passphrase : (keyChanged ? undefined : entry.auth.passphrase))
           : undefined,
-        password: auth.kind === 'password' ? auth.password : undefined,
+        // Key-first hosts may carry a password fallback. The browser never
+        // round-trips secrets, so an omitted password on update keeps the
+        // stored one (same PATCH semantics as passphrase).
+        password: auth.kind === 'key' || auth.kind === 'password'
+          ? (auth.password !== undefined ? auth.password : entry.auth.password)
+          : undefined,
         agentPath: auth.kind === 'agent'
           ? (auth.agentPath !== undefined ? normalizeAgentPath(auth.agentPath) : entry.auth.agentPath)
           : undefined,

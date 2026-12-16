@@ -17,6 +17,7 @@ import { WebSocket, WebSocketServer } from 'ws'
 import type { WebRoute, WebUpgradeRoute } from '@deepseek-ai/dsh-host-webserver'
 import type { SshEngine } from './engine.ts'
 import { TerminalSessionRegistry } from './engine/terminal-sessions.ts'
+import type { PresenceRegistry } from './presence.ts'
 import { readJsonBody, writeJson } from './http.ts'
 import { isLoopbackRequest } from './loopback.ts'
 import { SSH_API, type HostPayload, type TerminalServerFrame } from './protocol.ts'
@@ -44,6 +45,8 @@ export interface SshRoutesDeps {
   store: HostStore
   /** The engine (ops). */
   engine: SshEngine
+  /** Browser presence registry (client lifetime cleanup); optional for tests. */
+  presence?: PresenceRegistry
   /** Temp dir for upload/download staging (tests inject a sandbox). */
   stagingDir?: string
 /** Upload byte cap override (tests); defaults to MAX_UPLOAD_BYTES. */
@@ -129,7 +132,7 @@ const maxUploadBytes = deps.maxUploadBytes ?? MAX_UPLOAD_BYTES
             const entry = store.update(alias, body as unknown as Partial<HostPayload>)
             // Connection-relevant changes invalidate the pooled connection:
             // without this the pool would keep running commands on the old
-            // host/credentials until the idle sweep (up to 30 min later).
+            // host/credentials until the idle sweep (up to 2 h later).
             // Agent forwarding belongs here too: it is fixed per connection
             // (ssh2 negotiates it when the channel opens), so toggling it must
             // reconnect or the new setting silently never takes effect.
@@ -194,6 +197,30 @@ const maxUploadBytes = deps.maxUploadBytes ?? MAX_UPLOAD_BYTES
         } catch (error) {
           writeJson(res, 400, { error: error instanceof Error ? error.message : String(error) })
         }
+      },
+    },
+    {
+      kind: 'exact',
+      path: SSH_API.presence,
+      handler: async (req, res) => {
+        if (!guard(req, res, 'POST')) return
+        const body = (await readJsonBody(req)) as { clientId?: unknown; action?: unknown } | null
+        const clientId = typeof body?.clientId === 'string' ? body.clientId.trim() : ''
+        const action = typeof body?.action === 'string' ? body.action : ''
+        if (clientId === '' || !['open', 'heartbeat', 'close'].includes(action)) {
+          writeJson(res, 400, { error: 'clientId and action(open|heartbeat|close) are required' })
+          return
+        }
+        const presence = deps.presence
+        // When closeOnClientExit is off, the Host ignores presence reports and
+        // returns tracked:false so the browser stops scheduling heartbeats.
+        if (presence === undefined || !presence.enabled) {
+          writeJson(res, 200, { ok: true, tracked: false, enabled: false })
+          return
+        }
+        if (action === 'close') presence.close(clientId)
+        else presence.touch(clientId)
+        writeJson(res, 200, { ok: true, tracked: true, enabled: true, clients: presence.size() })
       },
     },
     {
