@@ -2,15 +2,15 @@
  * Host config store: one JSON file (`$DSH_HOME/dsh-ssh.json`, defaulting
  * to `~/.dsh`) holding every
  * SSH host entry, written atomically (tmp + rename). Also parses the user's
- * standard `~/.ssh/config` for one-shot import. Secrets (passwords,
- * passphrases) live in this user-owned file in plaintext — same trust model
- * as ssh-skill's annotated ssh-config comments; document it, never log it.
+ * standard `~/.ssh/config` for one-shot import. Windows protects new and
+ * changed secrets with current-user DPAPI. Legacy plaintext stays readable.
  */
 
 import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { dshHome } from './dsh-home.ts'
+import { decodeCredentials, encodeCredentials } from './credentials.ts'
 import type { HostPayload, ImportResult, ImportSkipBlock, ImportSkipReason, SshHostEntry, SshHostSummary } from './protocol.ts'
 import { sanitizeMac } from './mac/mac-address.ts'
 import { isPrivateIpv4, isSkippedIpv4 } from './mac/net-utils.ts'
@@ -166,6 +166,7 @@ export class HostStore {
       port: entry.port,
       user: entry.user,
       auth: entry.auth.kind,
+      ...(entry.auth.kind === 'key' && entry.auth.password ? {hasFallbackPassword: true} : {}),
       keyReady,
       proxyJump: [...entry.proxyJump],
       ...(entry.proxyCommand !== undefined ? { proxyCommand: entry.proxyCommand } : {}),
@@ -278,6 +279,11 @@ export class HostStore {
     }
     if (patch.port !== undefined) entry.port = patch.port
     if (patch.user !== undefined) entry.user = patch.user.trim()
+    if (patch.fallbackPassword !== undefined) {
+      if ((patch.auth?.kind ?? entry.auth.kind) !== 'key') throw new Error('fallbackPassword requires key auth')
+      if (patch.fallbackPassword !== null && typeof patch.fallbackPassword !== 'string') throw new Error('invalid fallbackPassword')
+      if (patch.auth?.password) throw new Error('conflicting password fields')
+    }
     if (patch.auth !== undefined) {
       const auth = patch.auth
       if (auth.kind !== 'key' && auth.kind !== 'password' && auth.kind !== 'agent') throw new Error('auth.kind must be key, password or agent')
@@ -305,13 +311,15 @@ export class HostStore {
         // round-trips secrets, so an omitted password on update keeps the
         // stored one (same PATCH semantics as passphrase).
         password: auth.kind === 'key' || auth.kind === 'password'
-          ? (auth.password !== undefined ? auth.password : entry.auth.password)
+          ? (auth.password || (auth.kind === entry.auth.kind ? entry.auth.password : undefined))
           : undefined,
         agentPath: auth.kind === 'agent'
           ? (auth.agentPath !== undefined ? normalizeAgentPath(auth.agentPath) : entry.auth.agentPath)
           : undefined,
       }
     }
+    if (patch.fallbackPassword === null) delete entry.auth.password
+    else if (patch.fallbackPassword) entry.auth.password = patch.fallbackPassword
     if (patch.proxyJump !== undefined) entry.proxyJump = [...patch.proxyJump]
     if (patch.proxyCommand !== undefined) entry.proxyCommand = mergedProxyCommand
     if (patch.description !== undefined) entry.description = patch.description.trim() || undefined
@@ -446,26 +454,28 @@ export class HostStore {
    * and GUI refresh; re-reading and re-parsing the whole file each call is
    * wasted work when the file has not changed. Any save invalidates.
    */
-  private cache: { mtimeMs: number; size: number; file: StoreFile } | undefined
+  private cache: { mtimeMs: number; size: number; file: StoreFile; stored: SshHostEntry[] } | undefined
 
   private load(): StoreFile {
     let stats: { mtimeMs: number; size: number }
     try {
       stats = statSync(this.path)
-    } catch {
+    } catch (error) {
       this.cache = undefined
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
       return { version: FORMAT_VERSION, hosts: [] }
     }
     if (this.cache !== undefined && this.cache.mtimeMs === stats.mtimeMs && this.cache.size === stats.size) {
-      return this.cache.file
+      return structuredClone(this.cache.file)
     }
+    this.cache = undefined
+    const text = readFileSync(this.path, 'utf8')
+    let parsed: StoreFile
     try {
-      const parsed = JSON.parse(readFileSync(this.path, 'utf8')) as StoreFile
+      parsed = JSON.parse(text) as StoreFile
       if (typeof parsed !== 'object' || parsed === null || !Array.isArray(parsed.hosts)) {
         throw new Error('store file shape invalid')
       }
-      this.cache = { mtimeMs: stats.mtimeMs, size: stats.size, file: parsed }
-      return parsed
     } catch {
       // A corrupt store must not brick the plugin — and must not be silently
       // overwritten by the next save: rename it aside for manual recovery
@@ -476,6 +486,10 @@ export class HostStore {
       } catch { /* best effort */ }
       return { version: FORMAT_VERSION, hosts: [] }
     }
+    // A different Windows account or unavailable DPAPI does not mean corrupt JSON.
+    const file = { ...parsed, hosts: decodeCredentials(parsed.hosts) }
+    this.cache = { mtimeMs: stats.mtimeMs, size: stats.size, file, stored: parsed.hosts }
+    return structuredClone(file)
   }
 
   private save(file: StoreFile): void {
@@ -484,7 +498,8 @@ export class HostStore {
     const tmp = this.path + '.tmp'
     // Secrets live in this file: keep it readable by the owner only. The
     // tmp file carries the 0600 mode through the rename.
-    writeFileSync(tmp, JSON.stringify(file, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 })
+    const hosts = encodeCredentials(file.hosts, this.cache?.file.hosts, this.cache?.stored)
+    writeFileSync(tmp, JSON.stringify({ ...file, hosts }, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 })
     renameSync(tmp, this.path)
     this.cache = undefined
   }

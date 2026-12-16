@@ -45,7 +45,7 @@ export interface AgentHostRow {
 
 /** Project one summary onto the agent-facing row shape. */
 export function toAgentHostRow(host: SshHostSummary): AgentHostRow {
-  const { proxyCommand, ...rest } = host
+  const { proxyCommand, hasFallbackPassword: _fallback, liveTerminals: _terminals, poolState: _pool, ...rest } = host
   return { ...rest, proxyCommandConfigured: proxyCommand !== undefined }
 }
 

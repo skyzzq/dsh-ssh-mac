@@ -4,16 +4,19 @@
  * and MAC seeding when a host is added. Run with:
  * node --experimental-strip-types scratch/verify.ts
  */
-import { mkdtempSync, writeFileSync, readdirSync } from 'node:fs'
-import { tmpdir, homedir } from 'node:os'
+import './offline-neighbors.mjs'
+import { mkdtempSync, writeFileSync, readdirSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { HostStore } from '../src/store.ts'
-import { buildConnectConfig, DEFAULTS, DEFAULT_IDLE_TIMEOUT_MS, isEncryptedPrivateKey, sweepPool, type PoolEngine, type PoolRecord } from '../src/engine/connection-pool.ts'
+const { buildConnectConfig, DEFAULTS, DEFAULT_IDLE_TIMEOUT_MS, isEncryptedPrivateKey, sweepPool } = await import('../src/engine/connection-pool.ts')
+import type { PoolEngine, PoolRecord } from '../src/engine/connection-pool.ts'
 import { PresenceRegistry } from '../src/presence.ts'
-import { MAC_DEFAULTS, recordConnectionIdentity, resolveMacTarget, invalidateMacCache } from '../src/mac/resolve.ts'
+const { MAC_DEFAULTS, recordConnectionIdentity, resolveMacTarget, invalidateMacCache } = await import('../src/mac/resolve.ts')
 import type { SshHostEntry } from '../src/protocol.ts'
 
 const ok = (name: string, pass: boolean, detail = ''): void => {
+  if (!pass) process.exitCode = 1
   console.log((pass ? 'PASS ' : 'FAIL ') + name + (detail === '' ? '' : '  ' + detail))
 }
 
@@ -33,7 +36,7 @@ function fakeStore(initial: { host: string; mac?: string }) {
   }
 }
 
-const opts = { ...MAC_DEFAULTS }
+const opts = { ...MAC_DEFAULTS, sweep: false }
 
 // 1. A record reached by MAC at a new address records that address.
 invalidateMacCache()
@@ -74,13 +77,16 @@ const [a, b] = await Promise.all([
 ])
 ok('resolve: concurrent callers agree', a.host === '192.168.0.195' && b.host === '192.168.0.195' && b.alias === 'TianJi-alt', a.source + '/' + b.source)
 
-// 8. Key-first ordering: a password record with a default identity offers the key first.
+// 8. Test ordering with an explicit fixture, never a user's private key.
+const dir = mkdtempSync(join(tmpdir(), 'ssh-mac-verify-'))
+const fixture = join(dir,'identity')
+writeFileSync(fixture, 'fixture for config assembly only')
 const passwordEntry: SshHostEntry = {
   alias: 'demo',
   host: '192.168.0.195',
   port: 22,
   user: 'nvidia',
-  auth: { kind: 'password', password: 'secret', keyPath: undefined },
+  auth: { kind: 'password', password: 'secret', keyPath: fixture },
   proxyJump: [],
   tags: [],
   createdAt: 0,
@@ -93,13 +99,62 @@ ok('auth: preferKey=false keeps password-only', passwordOnly.authHandler === und
 // A key-first host may carry a password fallback; publickey must precede it.
 const keyWithFallback: SshHostEntry = {
   ...passwordEntry,
-  auth: { kind: 'key', keyPath: join(homedir(), '.ssh', 'id_ed25519'), password: 'fallback' },
+  auth: { kind: 'key', keyPath: fixture, password: 'fallback' },
 }
 const keyFallback = buildConnectConfig(keyWithFallback, undefined, DEFAULTS)
 ok('auth: key-first keeps password fallback', keyFallback.password === 'fallback' && Array.isArray(keyFallback.authHandler) && (keyFallback.authHandler as string[])[1] === 'publickey' && (keyFallback.authHandler as string[])[2] === 'password', JSON.stringify(keyFallback.authHandler))
 
+// Exercise the real resolver and ssh2 configuration without opening a socket.
+const { Client } = await import('ssh2')
+const { SshEngine } = await import('../src/engine.ts')
+const { connectChain } = await import('../src/engine/connection-pool.ts')
+const hosts = new HostStore(join(dir, 'edit.json'))
+const demo = hosts.create({ ...keyWithFallback, mac: '20:bd:1d:28:be:d2' })
+const engine = new SshEngine(hosts, { mac: { ...MAC_DEFAULTS, learn: false, updateHost: false } })
+const originalConnect = Client.prototype.connect
+try {
+  for (const [code, count] of [['ECONNREFUSED', 2], ['EHOSTUNREACH', 2], ['ETIMEDOUT', 2], ['auth', 1], ['auth-timeout', 1], ['same', 1]]) {
+    invalidateMacCache()
+    const calls: string[] = []
+    globalThis.fixtureNeighbor = demo.host
+    Client.prototype.connect = function(config) {
+      calls.push(config.host)
+      if (code !== 'same') globalThis.fixtureNeighbor = '192.168.0.196'
+      if (code === 'auth-timeout') {
+        config.hostVerifier?.(Buffer.from('fixture-key'))
+        this.emit('handshake')
+      }
+      const errno = code === 'same' ? 'ECONNREFUSED' : code === 'auth-timeout' ? 'ETIMEDOUT' : code
+      this.emit('error', Object.assign(new Error('fixture'), { code: errno }))
+      return this
+    }
+    await connectChain(engine, demo).then(() => { throw Error('unexpected success') }, e => { if (e.message !== 'fixture') throw e })
+    ok('MAC retry ' + code, calls.length === count && calls[0] === demo.host && (count === 1 || calls[1] === '192.168.0.196'), calls.join(','))
+  }
+  ok('failed connections do not report success', engine.list()[0].lastAuthMethod === undefined)
+  for (const [steps, method] of [[2, 'publickey'], [3, 'password'], [4, 'keyboard-interactive']]) {
+    Client.prototype.connect = function(config) {
+      if (typeof config.authHandler === 'function') for (let i = 0; i < steps; i++) config.authHandler(null, false, () => {})
+      this.emit('ready')
+      return this
+    }
+    await connectChain(engine, demo)
+    ok('actual auth ' + method, engine.list()[0].lastAuthMethod === method)
+  }
+} finally {
+  Client.prototype.connect = originalConnect
+  delete globalThis.fixtureNeighbor
+  invalidateMacCache()
+  engine.dispose()
+}
+hosts.update('demo', {auth: {...demo.auth, password: ''}})
+ok('blank preserves fallback', hosts.find('demo')?.auth.password === 'fallback')
+hosts.update('demo', {fallbackPassword: 'changed'})
+ok('replace without key path', hosts.find('demo')?.auth.password === 'changed' && hosts.find('demo')?.auth.keyPath === fixture)
+hosts.update('demo', {fallbackPassword: null})
+ok('explicit clear removes fallback', hosts.find('demo')?.auth.password === undefined && !hosts.summarize(hosts.find('demo')!).hasFallbackPassword)
+
 // 9. Seeding: a new record picks up the MAC the table already knows.
-const dir = mkdtempSync(join(tmpdir(), 'ssh-mac-verify-'))
 const seeded = new HostStore(join(dir, 'hosts.json'), join(dir, 'missing-config'), host => host === '192.168.0.195' ? '20:bd:1d:28:be:d2' : undefined)
 const created = seeded.create({ alias: 'seeded', host: '192.168.0.195', user: 'nvidia', auth: { kind: 'password', password: 'x' } })
 ok('seed: MAC taken at add time', created.mac === '20:bd:1d:28:be:d2', String(created.mac))
@@ -145,7 +200,7 @@ invalidateMacCache()
 const unreachable = { alias: 'offline', host: '10.42.0.7', mac: '02:00:00:00:00:99' }
 const first = await resolveMacTarget(unreachable, { ...opts, sweepTimeoutMs: 200 })
 const second = await resolveMacTarget(unreachable, { ...opts, sweepTimeoutMs: 200 })
-ok('resolve: failure is cached', second.durationMs < first.durationMs && (second.note ?? '').includes('recent resolution failed'), String(second.note))
+ok('resolve: failure is cached', first.source === 'fallback' && !first.note?.includes('recent resolution failed') && second.note?.includes('recent resolution failed') === true, String(second.note))
 
 
 // IPv6 link-local: the LAN may stop handing out IPv4 leases entirely.
@@ -191,3 +246,4 @@ presence.close('tab-b')
 await new Promise(resolve => setTimeout(resolve, 25))
 ok('lifetime: presence re-arms', emptied === 2, String(emptied))
 presence.dispose()
+rmSync(dir, {recursive:true,force:true})

@@ -71,6 +71,8 @@ function blankOf(editing: SshHostSummary | null | undefined): FormState {
 /** The create/edit host modal. */
 export function HostFormDialog({ api, editing, onClose, onSaved }: HostFormDialogProps) {
   const [form, setForm] = useState<FormState>(() => blankOf(editing))
+  const [fallback, setFallback] = useState('')
+  const [clearFallback, setClearFallback] = useState(false)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
@@ -102,7 +104,7 @@ export function HostFormDialog({ api, editing, onClose, onSaved }: HostFormDialo
     }
     // A password-auth host needs a password on create; when editing, a blank
     // secret field preserves the stored credential instead.
-    if (editing == null && form.authKind === 'password' && form.password === '') {
+    if (editing?.auth !== 'password' && form.authKind === 'password' && form.password === '') {
       setError(tt('form.passwordRequired'))
       return
     }
@@ -117,18 +119,24 @@ export function HostFormDialog({ api, editing, onClose, onSaved }: HostFormDialo
       : form.authKind === 'key'
         ? form.keyPath.trim() === ''
         : false
+    if (form.authKind === 'key' && editing?.auth !== 'key' && secretEmpty) {
+      setError(tt('form.keyRequired'))
+      return
+    }
     const auth: HostPayload['auth'] = editing != null && secretEmpty
       ? undefined
       : form.authKind === 'password'
         ? { kind: 'password', password: form.password }
         : form.authKind === 'key'
-          ? { kind: 'key', keyPath: form.keyPath.trim(), passphrase: form.passphrase === '' ? undefined : form.passphrase }
+          ? { kind: 'key', keyPath: form.keyPath.trim(), password: editing == null && fallback ? fallback : undefined, passphrase: form.passphrase === '' ? undefined : form.passphrase }
           : { kind: 'agent', agentPath: form.agentPath.trim() === '' ? undefined : form.agentPath.trim() }
     const payload: HostPayload = {
       host,
       port,
       user,
       auth,
+      ...(editing != null && form.authKind === 'key' && (clearFallback || fallback)
+        ? { fallbackPassword: clearFallback ? null : fallback } : {}),
       // Always sent: an empty string is the documented clear for the MAC.
       mac: form.mac.trim(),
       proxyJump: splitList(form.proxyJump),
@@ -208,17 +216,31 @@ export function HostFormDialog({ api, editing, onClose, onSaved }: HostFormDialo
           {editing != null && <span className={css.hint}>{tt('form.authKeepHint')}</span>}
         </div>
         {form.authKind === 'key' ? (
-          <div className={css.formRow}>
-            <label className={css.field}>
-              <span className={css.fieldLabel}>{tt('form.keyPath')}</span>
-              <input className={css.input} value={form.keyPath} onChange={event => { set('keyPath', event.target.value) }} />
-              <span className={css.hint}>{tt('form.keyPathHint')}</span>
-            </label>
-            <label className={css.field}>
-              <span className={css.fieldLabel}>{tt('form.passphrase')}</span>
-              <input className={css.input} type="password" value={form.passphrase} onChange={event => { set('passphrase', event.target.value) }} />
-            </label>
-          </div>
+          <>
+            <div className={css.formRow}>
+              <label className={css.field}>
+                <span className={css.fieldLabel}>{tt('form.keyPath')}</span>
+                <input className={css.input} value={form.keyPath} onChange={event => { set('keyPath', event.target.value) }} />
+                <span className={css.hint}>{tt('form.keyPathHint')}</span>
+              </label>
+              <label className={css.field}>
+                <span className={css.fieldLabel}>{tt('form.passphrase')}</span>
+                <input className={css.input} type="password" value={form.passphrase} onChange={event => { set('passphrase', event.target.value) }} />
+              </label>
+            </div>
+            <div className={css.formRow}>
+              <label className={css.field}>
+                <span className={css.fieldLabel}>{tt('form.fallback')}</span>
+                <input className={css.input} type="password" autoComplete="new-password" disabled={clearFallback}
+                  value={fallback} onChange={event => setFallback(event.target.value)} />
+                {editing?.hasFallbackPassword && <span className={css.hint}>{tt('form.fallbackKeep')}</span>}
+              </label>
+              {editing?.hasFallbackPassword && <label className={css.field}>
+                <input type="checkbox" checked={clearFallback} onChange={event => setClearFallback(event.target.checked)} />
+                {tt('form.clearFallback')}
+              </label>}
+            </div>
+          </>
         ) : form.authKind === 'agent' ? (
           <label className={css.field}>
             <span className={css.fieldLabel}>{tt('form.agentPath')}</span>

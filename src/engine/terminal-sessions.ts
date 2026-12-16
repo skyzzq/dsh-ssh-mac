@@ -139,6 +139,14 @@ export class TerminalSessionRegistry {
     return this.sessions.size
   }
 
+  liveCount(alias: string): number {
+    let count = 0
+    for (const session of this.sessions.values()) {
+      if (session.alias === alias && session.shell && !session.exited) count++
+    }
+    return count
+  }
+
   /** Wire one socket's frames and lifecycle onto a session. */
   private bind(ws: WebSocket, session: HostedTerminal): void {
     session.sockets.add(ws)

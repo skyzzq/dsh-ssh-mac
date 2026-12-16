@@ -6,7 +6,7 @@
  * class composes them behind one new SshEngine instance per plugin apply.
  */
 
-import type { ClusterResult, ExecResult, SshHostSummary, TestResult, TransferProgress, TunnelInfo } from './protocol.ts'
+import type { ClusterResult, ExecResult, SshAuthMethod, SshHostEntry, SshHostSummary, TestResult, TransferProgress, TunnelInfo } from './protocol.ts'
 import type { HostStore } from './store.ts'
 import {
   DEFAULTS,
@@ -34,6 +34,7 @@ export type { TunnelRecord } from './engine/tunnel.ts'
 export class SshEngine {
   readonly store: HostStore
   readonly opts: Required<EngineOptions>
+  readonly lastAuth = new Map<string, SshAuthMethod>()
   readonly pool = new Map<string, PoolRecord>()
   readonly acquireQueue = new Map<string, Promise<PoolRecord>>()
   readonly tunnels = new Map<string, TunnelRecord>()
@@ -71,6 +72,13 @@ export class SshEngine {
 
   // ---------------------------------------------------------------- config
 
+  private summary(entry: SshHostEntry): SshHostSummary {
+    const host = this.store.summarize(entry)
+    const method = this.lastAuth.get(entry.alias)
+    if (method !== undefined) host.lastAuthMethod = method
+    return host
+  }
+
   /** Secret-free host list (filtered by the optional query). */
   list(query?: string): SshHostSummary[] {
     const needle = query?.trim().toLowerCase()
@@ -80,13 +88,13 @@ export class SshEngine {
         || (entry.description ?? '').toLowerCase().includes(needle)
         || entry.host.toLowerCase().includes(needle)
         || entry.tags.some(tag => tag.toLowerCase().includes(needle)))
-      .map(entry => this.store.summarize(entry))
+      .map(entry => this.summary(entry))
   }
 
   /** One host summary by alias. */
   find(alias: string): SshHostSummary | undefined {
     const entry = this.store.find(alias)
-    return entry === undefined ? undefined : this.store.summarize(entry)
+    return entry === undefined ? undefined : this.summary(entry)
   }
 
   // ------------------------------------------------------------ exec
@@ -166,8 +174,15 @@ export class SshEngine {
    * connection — the next operation re-connects from the current config.
    */
   dropAlias(alias: string): void {
+    this.lastAuth.delete(alias)
     stopAllTunnels(this, alias)
     disposeRecord(this, alias)
+  }
+
+  /** Closing a PTY must not interrupt other work on the shared connection. */
+  dropIdleAlias(alias: string): void {
+    const record = this.pool.get(alias)
+    if (record && !record.pinned && record.inFlight === 0) disposeRecord(this, alias, record)
   }
 
   /**

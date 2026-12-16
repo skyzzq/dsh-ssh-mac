@@ -172,7 +172,7 @@ export function TerminalPane({ api, controller, tab, active, canRemove, onFocus,
       else connection.close()
       return
     }
-    if (current.status === 'connecting' || intent === 'close') {
+    if (current.status === 'connecting' || current.status === 'connected' || intent === 'close') {
       controller.adoptTerminalLink(tab.id, connection, intent)
       return
     }
@@ -218,6 +218,7 @@ export function TerminalPane({ api, controller, tab, active, canRemove, onFocus,
       // The socket kept reporting while the tab was hidden; draw what it
       // retained before the live frames resume rather than showing a gap.
       bind(adopted, controller.readTerminalOutput(tab.id), view.term)
+      adopted.resize(view.term.cols, view.term.rows)
       return
     }
     if (tab.status === 'connecting') {
@@ -485,4 +486,3 @@ export function tabStateLabel(tab: TerminalTabRecord): string | undefined {
   if (tab.status === 'error') return tt('terminal.tabError')
   return undefined
 }
-

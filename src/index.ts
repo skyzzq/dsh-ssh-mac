@@ -227,7 +227,7 @@ const SECTION_ORDER = PLUGIN_TOOL_SECTION_ORDERS.ssh
 const SSH_TOOL_NAMES = ['ssh_list', 'ssh_exec', 'ssh_upload', 'ssh_download', 'ssh_tunnel', 'ssh_cluster', 'ssh_mac'] as const
 
 /** Model-facing announcement: plugin presence, capabilities, and limits. */
-export const SSH_GUIDANCE = '本机已安装 dsh-ssh 插件（DSH 远程 SSH 运维）：侧边栏「SSH」入口；在 dsh-web 插件全家桶仓库（packages/dsh-ssh）统一维护。能力：主机配置存 $DSH_HOME/dsh-ssh.json（默认 ~/.dsh）（可从 ~/.ssh/config 导入）；持久连接池复用长连接（默认保活：不按空闲断开、也不随网页关闭而清理；可在插件设置里开启 closeOnClientExit 让最后一个网页关闭后清理，或设置 idleTimeoutMs 启用空闲回收，或手动断开单台）；ssh_list 列出主机、ssh_exec 执行远程命令、ssh_upload/ssh_download 传输文件、ssh_tunnel 本地端口转发（访问远程数据库/内网服务）、ssh_cluster 按 aliases/environment/tags 至少一种非空 selector 筛选后集群并发执行；支持密钥/密码/ssh-agent 认证、passphrase 密钥、ProxyJump 跳板机（别名或 [user@]host[:port] 地址）与 OpenSSH 语义的 ProxyCommand（跳过堡垒机客户端场景，只能由用户在 GUI 配置，agent 不可写）；Web 终端走 WebSocket。限制：主机操作由用户在 GUI 中配置后 agent 方可使用；密码以明文存在用户主目录私有文件（权限 0600）；命令输出原样返回、可能含敏感信息；断线重连可能重放非幂等命令；传输/执行消耗真实远程资源，先确认再操作。路径区分：本机（dsh host）上的文件与命令一律用本地工具（read / write / edit / bash），ssh_* 工具只针对远程主机上的路径。用户提到「SSH / 远程服务器 / 服务器操作 / 跳板机 / 隧道 / 部署 / 上传下载」时即指本插件，请据此协作。'
+export const SSH_GUIDANCE = '本机已安装 dsh-ssh 插件（DSH 远程 SSH 运维）：侧边栏「SSH」入口；在 dsh-web 插件全家桶仓库（packages/dsh-ssh）统一维护。能力：主机配置存 $DSH_HOME/dsh-ssh.json（默认 ~/.dsh）（可从 ~/.ssh/config 导入）；持久连接池复用长连接（默认保活：不按空闲断开、也不随网页关闭而清理；可在插件设置里开启 closeOnClientExit 让最后一个网页关闭后清理，或设置 idleTimeoutMs 启用空闲回收，或手动断开单台）；ssh_list 列出主机、ssh_exec 执行远程命令、ssh_upload/ssh_download 传输文件、ssh_tunnel 本地端口转发（访问远程数据库/内网服务）、ssh_cluster 按 aliases/environment/tags 至少一种非空 selector 筛选后集群并发执行；支持密钥/密码/ssh-agent 认证、passphrase 密钥、ProxyJump 跳板机（别名或 [user@]host[:port] 地址）与 OpenSSH 语义的 ProxyCommand（跳过堡垒机客户端场景，只能由用户在 GUI 配置，agent 不可写）；Web 终端走 WebSocket。限制：主机操作由用户在 GUI 中配置后 agent 方可使用；Windows 通过当前用户 DPAPI 保护新增或更改的密码和私钥口令，旧明文及其他平台仍需保护配置文件；首次握手信任服务器公钥，后续换钥会拒绝连接；命令输出原样返回、可能含敏感信息；命令断线后结果可能未知，不自动重放；传输/执行消耗真实远程资源，先确认再操作。路径区分：本机（dsh host）上的文件与命令一律用本地工具（read / write / edit / bash），ssh_* 工具只针对远程主机上的路径。用户提到「SSH / 远程服务器 / 服务器操作 / 跳板机 / 隧道 / 部署 / 上传下载」时即指本插件，请据此协作。'
 
 /**
  * MAC-first addendum: how a recorded hardware address changes connecting.
@@ -339,8 +339,9 @@ function applyImpl(ctx: Context, config?: ResolvedConfig): void {
       disposeSection()
       disposeSection = undefined
     }
-    if (disposeRoutes !== undefined) {
+    if (!value.enabled && disposeRoutes !== undefined) {
       disposeRoutes()
+      engine.closeConnections()
       disposeRoutes = undefined
     }
     if (disposeTools !== undefined) {
@@ -359,7 +360,7 @@ function applyImpl(ctx: Context, config?: ResolvedConfig): void {
         text: visibleToolText(ctx.tools, SSH_TOOL_NAMES, SSH_GUIDANCE + SSH_GUIDANCE_MAC),
       })
     }
-    disposeRoutes = ctx.effect(
+    disposeRoutes ??= ctx.effect(
       () => {
         const disposers = routes.map(route => ctx.webServer.register(route))
         const upgradeDisposer = ctx.webServer.registerUpgrade(upgrade)

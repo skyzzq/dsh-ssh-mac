@@ -149,5 +149,6 @@ export function apply(ctx: ClientContext): void {
   }
   ctx.effect(() => () => {
     for (const dispose of disposers.splice(0)) dispose()
+    controller.disposeLinks()
   }, 'dsh-ssh: ui mounts')
 }

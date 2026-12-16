@@ -5,6 +5,8 @@
  */
 
 /** Authentication flavors a host entry may carry. */
+export type SshAuthMethod = 'none' | 'publickey' | 'password' | 'agent' | 'keyboard-interactive' | 'unknown'
+
 export type SshAuthKind = 'key' | 'password' | 'agent'
 
 /** One stored host entry (the $DSH_HOME/dsh-ssh.json store shape). */
@@ -78,6 +80,10 @@ export interface SshHostSummary {
   port: number
   user: string
   auth: SshAuthKind
+  lastAuthMethod?: SshAuthMethod
+  hasFallbackPassword?: boolean
+  liveTerminals?: number
+  poolState?: 'connected' | 'connecting' | 'broken' | 'none'
   /** Whether the key path exists on the host machine (key auth only). */
   keyReady: boolean
   proxyJump: string[]
@@ -164,6 +170,8 @@ export interface TestResult {
 
 /** Host edit payload (create/update); 'alias' comes from the URL for updates. */
 export interface HostPayload {
+  /** PATCH only. Empty keeps the fallback, null explicitly removes it. */
+  fallbackPassword?: string | null
   alias?: string
   host: string
   /**

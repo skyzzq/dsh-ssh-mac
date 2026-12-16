@@ -112,7 +112,17 @@ export function HostsTab({ api, onConnect }: HostsTabProps) {
     }
   }, [api])
 
-  useEffect(() => { void load() }, [load])
+  useEffect(() => {
+    const refresh = () => {
+      if (document.visibilityState === 'visible') void load(search.trim() || undefined)
+    }
+    const timer = window.setInterval(refresh, 10_000)
+    document.addEventListener('visibilitychange', refresh)
+    return () => {
+      window.clearInterval(timer)
+      document.removeEventListener('visibilitychange', refresh)
+    }
+  }, [load, search])
 
   // Debounced search: every keystroke re-filters through the API.
   useEffect(() => {
@@ -126,13 +136,14 @@ export function HostsTab({ api, onConnect }: HostsTabProps) {
   // Every async setState path guards with mountedRef, not just load(): a
   // promise settling after unmount would setState against the torn-down
   // environment (window is not defined, main-CI flake).
-  const runTest = async (alias: string): Promise<void> => {
+  const runTest = async (alias: string, refresh = true): Promise<void> => {
     if (!mountedRef.current) return
     setTestingAlias(alias)
     try {
       const result = await api.testHost(alias)
       if (!mountedRef.current) return
       setTestResults(prev => ({ ...prev, [alias]: result }))
+      if (refresh) void load(search.trim() || undefined)
     } catch (cause) {
       if (!mountedRef.current) return
       setTestResults(prev => ({ ...prev, [alias]: { ok: false, error: errorMessage(cause) } }))
@@ -158,7 +169,8 @@ export function HostsTab({ api, onConnect }: HostsTabProps) {
     if (!mountedRef.current) return
     setTestingGroup(group.key)
     try {
-      await Promise.all(group.hosts.map(host => runTest(host.alias)))
+      await Promise.all(group.hosts.map(host => runTest(host.alias, false)))
+      if (mountedRef.current) void load(search.trim() || undefined)
     } finally {
       if (mountedRef.current) setTestingGroup(null)
     }
@@ -222,6 +234,10 @@ export function HostsTab({ api, onConnect }: HostsTabProps) {
     void commitReorder(alias, target.alias, delta === 1)
   }
 
+  const authLabels = {
+    publickey: tt('form.auth.key'), password: tt('form.auth.password'), agent: tt('form.auth.agent'),
+    'keyboard-interactive': 'Keyboard-interactive', none: tt('hosts.authNone'), unknown: tt('hosts.authUnknown'),
+  }
   const renderHostCard = (host: SshHostSummary): ReactNode => {
     const test = testResults[host.alias]
     const drop = dropTarget !== null && dropTarget.alias === host.alias ? dropTarget : null
@@ -313,7 +329,12 @@ export function HostsTab({ api, onConnect }: HostsTabProps) {
           <div className={css.hostMeta}>
             <span>{host.user}</span>
             <span className={css.dot} aria-hidden="true" />
-            <span className={css.badge} data-kind={host.auth}>{host.auth === 'key' ? tt('form.auth.key') : host.auth === 'password' ? tt('form.auth.password') : tt('form.auth.agent')}</span>
+            <span className={css.badge} data-kind={host.auth}>{host.hasFallbackPassword ? tt('hosts.keyBackup') : host.auth === 'key' ? tt('form.auth.key') : host.auth === 'password' ? tt('form.auth.password') : tt('form.auth.agent')}</span>
+            {host.lastAuthMethod && <span className={css.badge}>{tt('hosts.lastAuth', { method: authLabels[host.lastAuthMethod] })}</span>}
+            {!!host.liveTerminals && <span>{tt('hosts.liveShells')} · {host.liveTerminals}</span>}
+            {host.poolState && (host.poolState !== 'none' || !host.liveTerminals) && (
+              <span>{host.poolState === 'connected' ? tt('hosts.poolLive') : host.poolState === 'connecting' ? tt('hosts.poolPending') : host.poolState === 'broken' ? tt('hosts.poolBroken') : tt('hosts.noLink')}</span>
+            )}
             {host.tags.length > 0 && (
               <>
                 <span className={css.dot} aria-hidden="true" />

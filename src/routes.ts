@@ -96,7 +96,13 @@ const maxUploadBytes = deps.maxUploadBytes ?? MAX_UPLOAD_BYTES
         }
         const url = new URL(req.url ?? '/', 'http://localhost')
         if (method === 'GET') {
-          writeJson(res, 200, { hosts: engine.list(queryParam(url, 'query')) })
+          const hosts = engine.list(queryParam(url, 'query')).map(host => {
+            const pooled = engine.pool.get(host.alias)
+            const poolState = engine.acquireQueue.has(host.alias) ? 'connecting'
+              : pooled?.broken ? 'broken' : pooled ? 'connected' : 'none'
+            return { ...host, poolState, liveTerminals: terminalSessions.liveCount(host.alias) }
+          })
+          writeJson(res, 200, { hosts })
           return
         }
         if (method === 'POST') {
@@ -137,7 +143,7 @@ const maxUploadBytes = deps.maxUploadBytes ?? MAX_UPLOAD_BYTES
             // (ssh2 negotiates it when the channel opens), so toggling it must
             // reconnect or the new setting silently never takes effect.
             const patch = body as Record<string, unknown>
-            if (['host', 'port', 'user', 'auth', 'proxyJump', 'proxyCommand', 'forwardAgent'].some(key => patch[key] !== undefined)) {
+            if (['host', 'port', 'user', 'auth', 'fallbackPassword', 'proxyJump', 'proxyCommand', 'forwardAgent'].some(key => patch[key] !== undefined)) {
               engine.dropAlias(alias)
             }
             writeJson(res, 200, { host: store.summarize(entry) })
@@ -192,7 +198,7 @@ const maxUploadBytes = deps.maxUploadBytes ?? MAX_UPLOAD_BYTES
           return
         }
         try {
-          engine.dropAlias(body.alias)
+          engine.dropIdleAlias(body.alias)
           writeJson(res, 200, { ok: true })
         } catch (error) {
           writeJson(res, 400, { error: error instanceof Error ? error.message : String(error) })

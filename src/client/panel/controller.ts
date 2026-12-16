@@ -454,7 +454,12 @@ export class PanelController {
     // intent is retargeted in the live entry instead of being forgotten, because
     // forgetting it leaves the old detach handler in charge of the ready frame.
     const adopted = this.adoptedLinks.get(id)
-    if (adopted !== undefined) adopted.intent = 'close'
+    if (adopted !== undefined) {
+      if (this.terminalTab(id)?.sessionId) {
+        this.adoptedLinks.delete(id)
+        adopted.connection.close()
+      } else adopted.intent = 'close'
+    }
     if (index < 0) return
     const wasActive = this.activeTerminalTabId === id
     this.terminalTabs = this.terminalTabs.filter(tab => tab.id !== id)
@@ -616,10 +621,8 @@ export class PanelController {
   }
 
   /**
-   * Keep a still-connecting socket alive after its view went away. The socket
-   * cannot be detached yet (no session id), so the intent is applied when the
-   * host reports it: `detach` leaves the shell for a later reattach, `close`
-   * ends the session of a tab the user closed.
+   * Own the live socket while its pane is hidden. Detach from the view only;
+   * the host's orphan timeout must not run while this tab still owns the PTY.
    * @param tabId - the tab the socket belongs to.
    * @param connection - the live connection.
    * @param intent - what to do once the session id arrives.
@@ -644,15 +647,17 @@ export class PanelController {
       // The intent is read now, not when the socket was adopted: closing the tab
       // while it connects retargets the entry to `close`, and a detach here
       // would leave a host PTY nobody owns.
-      const decided = this.adoptedLinks.get(tabId)?.intent ?? entry.intent
-      this.adoptedLinks.delete(tabId)
+      if (entry.intent === 'close') {
+        this.adoptedLinks.delete(tabId)
+        connection.close()
+        return
+      }
       this.readyTerminalTab(tabId, sessionId)
-      if (decided === 'close') connection.close()
-      else connection.detach()
     }
     connection.onExit = (_code, error) => {
       this.adoptedLinks.delete(tabId)
-      this.failTerminalTab(tabId, error ?? 'connection closed')
+      if (this.terminalTab(tabId)?.status === 'connected') this.exitTerminalTab(tabId, error)
+      else this.failTerminalTab(tabId, error ?? 'connection closed')
     }
   }
 
@@ -674,6 +679,11 @@ export class PanelController {
     // onOutput stays: the view replaces it when it binds, and keeping it until
     // then means no chunk is lost between reclaim and bind.
     return adopted.connection
+  }
+
+  disposeLinks(): void {
+    for (const { connection } of this.adoptedLinks.values()) connection.detach()
+    this.adoptedLinks.clear()
   }
 
   private commit(): void {

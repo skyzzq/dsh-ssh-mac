@@ -6,9 +6,10 @@
 import { existsSync, readFileSync } from 'node:fs'
 import type { Duplex } from 'node:stream'
 import { Client, type ConnectConfig } from 'ssh2'
-import type { ExecResult, SshHostEntry } from '../protocol.ts'
+import type { ExecResult, SshAuthMethod, SshHostEntry } from '../protocol.ts'
 import { expandHome, normalizeAgentPath, type HostStore } from '../store.ts'
-import { MAC_DEFAULTS, recordConnectionIdentity, resolveMacTarget, type MacOptions } from '../mac/resolve.ts'
+import { invalidateMacCache, MAC_DEFAULTS, recordConnectionIdentity, resolveMacTarget, type MacOptions } from '../mac/resolve.ts'
+import { hostIdentity } from './host-identity.ts'
 import { startProxyCommand, type ProxyTarget } from './proxy-command.ts'
 
 /** Default engine knobs. */
@@ -90,6 +91,7 @@ export interface PoolRecord {
  * (engine.ts facade) satisfies this structurally.
  */
 export interface PoolEngine {
+  readonly lastAuth?: Map<string, SshAuthMethod>
   readonly store: HostStore
   readonly opts: Required<EngineOptions>
   readonly pool: Map<string, PoolRecord>
@@ -317,8 +319,16 @@ export function isReadyTimeout(error: Error): boolean {
   return (error as Error & { level?: unknown }).level === 'client-timeout'
 }
 
+class AddressFailure extends Error {}
+
 /** Connect one ssh2 client (resolve on ready, reject on error/close). */
-export function connectClient(config: ConnectConfig, onKeyboardInteractive?: KeyboardInteractiveHandler): Promise<Client> {
+export function connectClient(
+  config: ConnectConfig,
+  identity: ReturnType<typeof hostIdentity>,
+  onKeyboardInteractive?: KeyboardInteractiveHandler,
+  onVerified?: () => void,
+): Promise<Client> {
+  config.hostVerifier = identity.verify
   return new Promise((resolve, reject) => {
     const client = new Client()
     let settled = false
@@ -337,10 +347,25 @@ export function connectClient(config: ConnectConfig, onKeyboardInteractive?: Key
       }
       try { client.destroy() } catch { /* already closed */ }
       const cause = error instanceof Error ? error : new Error(String(error))
-      reject(isReadyTimeout(cause) ? new Error(readyTimeoutMessage(config.readyTimeout, handshakeComplete)) : cause)
+      const mismatch = identity.failure()
+      if (mismatch) {
+        reject(mismatch)
+      } else if (isReadyTimeout(cause)) {
+        const timeout = new Error(readyTimeoutMessage(config.readyTimeout, handshakeComplete))
+        reject(handshakeComplete ? timeout : new AddressFailure(timeout.message, { cause }))
+      } else if (!handshakeComplete && ['ECONNREFUSED', 'ETIMEDOUT', 'EHOSTUNREACH', 'ENETUNREACH'].includes((cause as NodeJS.ErrnoException).code ?? '')) {
+        reject(Object.assign(new AddressFailure(cause.message, { cause }), { code: (cause as NodeJS.ErrnoException).code }))
+      } else {
+        reject(cause)
+      }
     }
     client.once('handshake', () => {
       handshakeComplete = true
+      if (settled) return
+      try {
+        identity.confirm()
+        onVerified?.()
+      } catch (error) { fail(error) }
     })
     client.once('ready', () => {
       if (settled) return
@@ -513,16 +538,19 @@ export async function connectChain(
     if (!resolution.resolved || resolution.host === candidate.host) return candidate
     console.info('[dsh-ssh-mac] ' + candidate.alias + ': ' + String(candidate.mac) + ' → ' + resolution.host
       + ' (' + resolution.source + ', ' + resolution.durationMs + ' ms)')
-    // A resolution that reached an address is proof about where the machine
-    // lives, and it is proof that arrives before authentication: record it
-    // now, so a host whose password has gone stale still tracks its address.
-    if (engine.opts.mac.updateHost) {
-      void recordConnectionIdentity(engine.store, candidate.alias, resolution.host, { ...engine.opts.mac, learn: false })
-        .catch(() => undefined)
-    }
     return { ...candidate, host: resolution.host }
   }
-  const targetEntry = await dial(entry)
+  const connectVerified = (candidate: SshHostEntry, config: ConnectConfig) => {
+    const identity = hostIdentity(engine.store.path, candidate.alias, candidate.port)
+    return connectClient(config, identity, onKeyboardInteractive, () => {
+      // Keep a verified DHCP move even if the user's credentials have expired.
+      if (candidate.mac && engine.opts.mac.enabled && engine.opts.mac.updateHost) {
+        void recordConnectionIdentity(engine.store, candidate.alias, candidate.host, { ...engine.opts.mac, learn: false })
+          .catch(() => undefined)
+      }
+    })
+  }
+  let targetEntry = await dial(entry)
   let sock: ConnectConfig['sock'] = targetEntry.proxyCommand !== undefined ? startTransport(targetEntry) : undefined
   try {
     for (let index = 0; index < chain.length; index += 1) {
@@ -534,7 +562,7 @@ export async function connectChain(
       const hopSock = index === 0 && hop.proxyCommand !== undefined ? startTransport(hop) : sock
       let hopClient: Client
       try {
-        hopClient = await connectClient(buildConnectConfig(hop, hopSock, engine.opts), onKeyboardInteractive)
+        hopClient = await connectVerified(hop, buildConnectConfig(hop, hopSock, engine.opts))
       } catch (error) {
         // Name the hop: an address hop (or a typo'd alias) must stay
         // diagnosable from the error alone.
@@ -567,12 +595,40 @@ export async function connectChain(
   }
   let target: Client | undefined
   try {
-    target = await connectClient(buildConnectConfig(targetEntry, sock, engine.opts), onKeyboardInteractive)
+    const connectTarget = async () => {
+      const config = buildConnectConfig(targetEntry, sock, engine.opts)
+      // Mirror ssh2's simple array handler, including its default order for
+      // single credentials and forwarded agents. Only ready commits a method.
+      const order: SshAuthMethod[] = config.authHandler ?? [
+        'none',
+        ...(config.password !== undefined ? ['password'] : []),
+        ...(config.privateKey !== undefined ? ['publickey'] : []),
+        ...(config.agent !== undefined ? ['agent'] : []),
+        'keyboard-interactive',
+      ]
+      let index = 0
+      config.authHandler = () => order[index++] ?? false
+      const client = await connectVerified(targetEntry, config)
+      engine.lastAuth?.set(entry.alias, order[index - 1] ?? 'unknown')
+      return client
+    }
+    try {
+      target = await connectTarget()
+    } catch (error) {
+      // Only a direct socket identifies the failing address unambiguously.
+      if (sock || !entry.mac || !engine.opts.mac.enabled || !(error instanceof AddressFailure)) throw error
+      invalidateMacCache(entry.mac)
+      // An unresolved lookup must not send credentials to a different fallback IP.
+      const fresh = await dial(targetEntry)
+      if (fresh.host === targetEntry.host) throw error
+      targetEntry = fresh
+      target = await connectTarget()
+    }
     // Learning runs off the connect path: it is a convenience (a record that
     // only knew an address starts identifying itself, and one reached by MAC
     // keeps its address current), never a precondition.
-    if (engine.opts.mac.learn || engine.opts.mac.updateHost) {
-      void recordConnectionIdentity(engine.store, entry.alias, targetEntry.host, engine.opts.mac).catch(() => undefined)
+    if (engine.opts.mac.learn) {
+      void recordConnectionIdentity(engine.store, entry.alias, targetEntry.host, { ...engine.opts.mac, updateHost: false }).catch(() => undefined)
     }
     return { client: target, hops }
   } catch (error) {
@@ -688,6 +744,7 @@ export async function execCommand(engine: PoolEngine, alias: string, command: st
   const started = Date.now()
   const budget = timeoutMs !== undefined && timeoutMs > 0 ? timeoutMs : engine.opts.defaultExecTimeoutMs
   return withClient(engine, alias, async (client) => {
+    signal?.throwIfAborted()
     return await new Promise<ExecResult>((resolve, reject) => {
       // Caller cancellation is cooperative and quiescent: aborting closes the
       // remote channel and settles this call like a timeout does, so the
@@ -764,10 +821,7 @@ export async function execCommand(engine: PoolEngine, alias: string, command: st
             return
           }
           if (typeof code !== 'number' && !timedOut) {
-            // The channel closed without an exit status: the connection
-            // dropped mid-flight. Reject so withClient can reconnect and
-            // retry within the attempt budget.
-            reject(new Error('ssh: connection lost mid-flight (channel closed without an exit status)'))
+            reject(new Error('ssh: command outcome unknown (no exit status); not retried'))
             return
           }
           resolve({
@@ -788,9 +842,9 @@ export async function execCommand(engine: PoolEngine, alias: string, command: st
             resolve(cancelledResult())
             return
           }
-          reject(streamError)
+          reject(new Error('ssh: command outcome unknown; not retried: ' + streamError.message))
         })
       })
     })
-  })
+  }, 1, signal)
 }

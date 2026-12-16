@@ -6,12 +6,13 @@
  * Heartbeats cover crashes where no close event can be delivered.
  */
 
-import { SshApi, type PresenceAction } from './api.ts'
+import type { SshApi } from './api.ts'
+import type { PresenceAction } from '../protocol.ts'
 
 /** sessionStorage key; a tab id is per browsing context, not per origin. */
 const CLIENT_ID_KEY = 'dsh-ssh:client-id'
 
-/** Heartbeat cadence; the Host drops a client after 60 s without a beat. */
+/** Browser presence is independent of the SSH transport keepalive. */
 const HEARTBEAT_MS = 15_000
 
 /** Return a stable id for this tab, without throwing in privacy modes. */
@@ -48,7 +49,6 @@ export class BrowserPresence {
     if (this.started) return
     this.started = true
     window.addEventListener('pagehide', this.onPageHide)
-    window.addEventListener('beforeunload', this.onPageHide)
     window.addEventListener('pageshow', this.onPageShow)
     // The open report tells us whether the Host is tracking presence. Only
     // then do we pay for heartbeats; in keep-alive mode this is a no-op.
@@ -61,7 +61,6 @@ export class BrowserPresence {
   private startHeartbeats(): void {
     if (this.timer !== undefined || !this.started) return
     this.timer = setInterval(() => { void this.report('heartbeat') }, this.heartbeatMs)
-    this.timer.unref?.()
   }
 
   /** Stop heartbeats and tell the Host this client is gone. */
@@ -71,7 +70,6 @@ export class BrowserPresence {
     if (this.timer !== undefined) clearInterval(this.timer)
     this.timer = undefined
     window.removeEventListener('pagehide', this.onPageHide)
-    window.removeEventListener('beforeunload', this.onPageHide)
     window.removeEventListener('pageshow', this.onPageShow)
     void this.report('close')
   }

@@ -43,7 +43,7 @@ const TABS: ReadonlyArray<{ id: SshTab; label: () => string }> = [
 
 /** The tabbed SSH panel. */
 export function SshPanel({ controller, api, terminalFont, isFloating = false }: SshPanelProps) {
-  const { panelOpen, activeTab } = useSyncExternalStore(
+  const { panelOpen, activeTab, isFloatHidden } = useSyncExternalStore(
     useCallback(listener => controller.subscribe(listener), [controller]),
     useCallback(() => controller.getSnapshot(), [controller]),
   )
@@ -95,7 +95,7 @@ export function SshPanel({ controller, api, terminalFont, isFloating = false }: 
           <TerminalTab api={api} controller={controller} terminalFont={terminalFont} />
         )}
         {activeTab === 'transfer' && <TransferTab api={api} />}
-        {activeTab === 'tunnels' && <TunnelsTab api={api} active={panelOpen} />}
+        {activeTab === 'tunnels' && <TunnelsTab api={api} active={isFloating ? !isFloatHidden : panelOpen} />}
         {activeTab === 'cluster' && <ClusterTab api={api} />}
       </div>
     </div>

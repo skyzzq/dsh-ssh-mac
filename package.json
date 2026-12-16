@@ -1,7 +1,7 @@
 {
   "name": "dsh-ssh-mac",
   "description": "MAC-first SSH plugin for DeepSeek Harness: MAC resolution, multi-terminal lists, and resizable floating window",
-  "version": "1.7.0",
+  "version": "1.8.0",
   "type": "module",
   "engines": {
     "node": "^22.19.0 || >=24.0.0"
@@ -49,11 +49,12 @@
     "react-dom": "^18.2.0"
   },
   "devDependencies": {
-    "tsdown": "0.22.2",
-    "typescript": "~5.7.3",
-    "esbuild": "^0.25.5",
+    "@deepseek-ai/dsh-client-ui-slots": "^0.2.1-rc.5",
     "@types/react": "^18.3.0",
-    "@types/react-dom": "^18.3.0"
+    "@types/react-dom": "^18.3.0",
+    "esbuild": "^0.25.5",
+    "tsdown": "0.22.2",
+    "typescript": "~5.7.3"
   },
   "files": [
     "lib/**/*.js",
@@ -69,12 +70,17 @@
     "sync": "node scripts/sync-to-profile.mjs",
     "rebuild": "tsdown && node scripts/sync-to-profile.mjs",
     "verify": "node --experimental-strip-types scratch/verify.ts",
-    "typecheck": "tsc -p tsconfig.host.json",
+    "typecheck": "tsc -p tsconfig.host.json && tsc -p tsconfig.client.json",
     "build:client": "node scripts/build-client.mjs",
     "build:all": "tsdown && node scripts/build-client.mjs",
     "pack:release": "node scripts/prepare-publish.mjs",
     "verify:panes": "esbuild scratch/verify-panes.ts --bundle --platform=node --format=esm --outfile=scratch/.verify-panes.mjs --log-level=warning && node scratch/.verify-panes.mjs",
-    "verify:all": "npm run verify && npm run verify:panes"
+    "verify:lifetime": "esbuild scratch/lifetime.test.ts --bundle --packages=external --platform=node --format=esm --outfile=node_modules/.lifetime.mjs --log-level=warning && node node_modules/.lifetime.mjs",
+    "verify:credentials": "node --experimental-strip-types scratch/credentials.test.ts",
+    "verify:host-identity": "node --experimental-strip-types scratch/host-identity.test.ts",
+    "verify:all": "npm run verify && npm run verify:panes && npm run verify:lifetime && npm run verify:credentials && npm run verify:host-identity",
+    "verify:pack": "node scripts/verify-pack.mjs",
+    "test": "npm run typecheck && npm run verify:all"
   },
   "license": "Apache-2.0",
   "repository": {
